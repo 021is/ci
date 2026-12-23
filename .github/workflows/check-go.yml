@@ -91,6 +91,13 @@ on:
         description: >-
           Debian packages the tests run, space-separated, e.g. `tmux`: installed in the test job
           before the tests (those already there are skipped). Empty: nothing is installed.
+      test_jobs:
+        required: false
+        type: number
+        default: 1
+        description: >-
+          How many packages the `test` job tests at once, each its own `go test`. More than 1 only
+          for a module whose packages' tests share no port, folder, server or other name.
       danceclub_platform:
         required: false
         type: boolean
@@ -395,29 +402,54 @@ jobs:
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}"
           fi
 
-      # Real databases through Testcontainers, one package at a time: the slots share the CI box.
-      # Each package is its OWN `go test`: testcontainers-go gives every package of one `go test` one
-      # shared reaper (Ryuk), and the next package found the last one's reaper shutting down. Every
-      # package runs; the step fails if any failed. In a random order (-shuffle=on, its seed printed
-      # for a rerun): a test that passes only after another one leans on state it should reset.
+      # Real databases through Testcontainers. Each package is its OWN `go test`: testcontainers-go
+      # gives every package of one `go test` one shared reaper (Ryuk), and the next package found the
+      # last one's reaper shutting down. `test_jobs` of them run at once (1 unless the caller says:
+      # the slots share the CI box), the ones with the most test code first, so a long one is not
+      # left to run alone at the end. A package's output is printed whole when it ends. Every package
+      # runs; the step names each one that did not pass. In a random order (-shuffle=on, its seed
+      # printed for a rerun): a test that passes only after another one leans on state it should reset.
       - name: Tests with the race detector, in a random order
         env:
           CGO_ENABLED: "1"
+          TEST_JOBS: ${{ inputs.test_jobs }}
         run: |
           set -uo pipefail
-          # Every test binary compiled first, all packages at once (-c: compile, never run); the loop
-          # then reuses the build cache. Not fatal: the loop still names a package that fails to build.
-          if ! out=$(go test -race -c -o "$RUNNER_TEMP/test-bin/" ./... 2>&1); then
-            printf '::warning::The parallel test compile failed; the packages compile one by one.\n%s\n' "$out"
-          fi
-          failed=()
-          for pkg in $(go list ./...); do
-            go test -race -shuffle=on "$pkg" || failed+=("$pkg")
-          done
-          if [ ${#failed[@]} -gt 0 ]; then
-            printf '::error::Tests failed in %s\n' "${failed[@]}"
+          if ! [[ "$TEST_JOBS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::test_jobs must be a whole number, 1 or more (got '$TEST_JOBS')."
             exit 1
           fi
+          # Every test binary compiled first, all packages at once (-c: compile, never run); the runs
+          # then reuse the build cache. The binaries go nowhere: written to one folder, two packages of
+          # one name collide and nothing compiles. Not fatal: a run names a package that fails to build.
+          if ! out=$(go test -race -c -o /dev/null ./... 2>&1); then
+            printf '::warning::The parallel test compile failed; the packages compile one by one.\n%s\n' "$out"
+          fi
+          list=$(go list -f '{{.ImportPath}} {{.Dir}}' ./...) || exit 1
+          export results="$RUNNER_TEMP/test-results"
+          rm -rf "$results"
+          mkdir -p "$results"
+          : >"$results/passed"
+          while read -r pkg dir; do
+            echo "$(cat "$dir"/*_test.go 2>/dev/null | wc -c) $pkg"
+          done <<<"$list" | sort -k1,1nr -k2 | cut -d' ' -f2 >"$results/packages"
+          run_package() {
+            local log="$results/${1//\//_}.log" start=$SECONDS
+            if go test -race -shuffle=on "$1" >"$log" 2>&1; then echo "$1" >>"$results/passed"; fi
+            echo "($((SECONDS - start)) s: $1)" >>"$log"
+            flock "$results/lock" cat "$log"
+          }
+          export -f run_package
+          # A run that is killed (out of memory) stops xargs: what it never reached is not in
+          # `passed`, so it is named below like any failure.
+          xargs -P "$TEST_JOBS" -I{} bash -c 'run_package "$1"' _ {} <"$results/packages" || true
+          # grep exits 1 when nothing is left, which is the pass; anything above is its own failure.
+          failed=$(grep -vxF -f "$results/passed" "$results/packages") || [ $? -eq 1 ] || exit 1
+          if [ -n "$failed" ]; then
+            printf '::error::Tests failed in %s\n' $failed
+            exit 1
+          fi
+          echo "$(wc -l <"$results/passed") packages passed, $TEST_JOBS at a time."
 
       - name: The platform module's token removed
         if: always() && inputs.danceclub_platform

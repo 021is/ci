@@ -29,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `check-go.yml`: `test_jobs`, how many packages the `test` job tests at once (1 when not given, so
+  no caller changes). Each is still its own `go test` with the race detector in a random order, the
+  ones with the most test code first; a package's output is printed whole when it ends, and every
+  package that did not pass is named. A module `go list` cannot read now fails the step. The
+  compile of every test binary ahead of the runs writes them nowhere: a module with two packages of
+  one name failed it, and its packages compiled one by one.
 - `check-go.yml`: `danceclub_platform: true` for a 021 module on DanceClub's private platform
   module: `check`, `test` and `image` each mint a read token for DanceClub-Platform/danceclub-platform
   from the release app (installed in both orgs) through the new composite action

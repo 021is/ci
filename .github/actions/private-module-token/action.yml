@@ -1,0 +1,81 @@
+name: One private Go module
+description: |
+  A read token for one private repository, minted from the release app, so a Go build fetches the
+  module in it. The caller names the repository; the token can read its contents and nothing else, and
+  the app must be let in to it (its installation's repositories). The token lives in one git config
+  file under $RUNNER_TEMP (0600), included through GIT_CONFIG_* in the job's environment, never the
+  runner's ~/.gitconfig and never in the environment itself. The calling job removes that file in an
+  `if: always()` step; the app token is revoked when the job ends (create-github-app-token's post step).
+
+  It adds to the GIT_CONFIG_* and GOPRIVATE an earlier step left. danceclub-platform-token sets them
+  anew, so a job that needs both calls that one first.
+
+inputs:
+  client-id:
+    description: The release app's client id (RELEASE_APP_CLIENT_ID).
+    required: true
+  private-key:
+    description: The release app's private key (RELEASE_APP_PRIVATE_KEY).
+    required: true
+  owner:
+    description: Who the repository belongs to, e.g. `021is`.
+    required: true
+  repository:
+    description: The one repository's name, without its owner.
+    required: true
+
+outputs:
+  config-file:
+    description: The git config file holding the token, for the job's always-run removal.
+    value: ${{ steps.config.outputs.file }}
+
+runs:
+  using: composite
+  steps:
+    # `repositories` below takes a list, and an empty one is every repository of the owner's.
+    - name: One repository, named whole
+      shell: bash
+      env:
+        OWNER: ${{ inputs.owner }}
+        REPOSITORY: ${{ inputs.repository }}
+      run: |
+        set -euo pipefail
+        for name in "$OWNER" "$REPOSITORY"; do
+          if ! [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::owner and repository must each be one name (got '$OWNER' and '$REPOSITORY')."
+            exit 1
+          fi
+        done
+
+    - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+      id: token
+      with:
+        client-id: ${{ inputs.client-id }}
+        private-key: ${{ inputs.private-key }}
+        owner: ${{ inputs.owner }}
+        repositories: ${{ inputs.repository }}
+        permission-contents: read
+
+    - name: The token in a git config file, included by the job's environment
+      id: config
+      shell: bash
+      env:
+        TOKEN: ${{ steps.token.outputs.token }}
+        OWNER: ${{ inputs.owner }}
+        REPOSITORY: ${{ inputs.repository }}
+      run: |
+        set -euo pipefail
+        at="github.com/$OWNER/$REPOSITORY"
+        file="$RUNNER_TEMP/module-$OWNER-$REPOSITORY.gitconfig"
+        (
+          umask 077
+          printf '[url "https://x-access-token:%s@%s"]\n\tinsteadOf = https://%s\n' "$TOKEN" "$at" "$at" > "$file"
+        )
+        next="${GIT_CONFIG_COUNT:-0}"
+        {
+          echo "GIT_CONFIG_COUNT=$((next + 1))"
+          echo "GIT_CONFIG_KEY_$next=include.path"
+          echo "GIT_CONFIG_VALUE_$next=$file"
+          echo "GOPRIVATE=${GOPRIVATE:+$GOPRIVATE,}$at"
+        } >> "$GITHUB_ENV"
+        echo "file=$file" >> "$GITHUB_OUTPUT"

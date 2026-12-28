@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `check-go.yml`: `test_parts`, into how many jobs that run at once the packages are dealt (1 when
+  not given, so no caller changes). Each package is in one part, which every part checks before it
+  tests; the check `test` keeps its name and is green only when every part is.
 - `check-go.yml`: `test_jobs`, how many packages the `test` job tests at once (1 when not given, so
   no caller changes). Each is still its own `go test` with the race detector in a random order, the
   ones with the most test code first; a package's output is printed whole when it ends, and every

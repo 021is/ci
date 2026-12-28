@@ -5,7 +5,8 @@ name: Check (Go)
 # then split in TWO jobs that run at once on the org's two slots, so a check stays under 3 minutes:
 #
 #   check  build, vet, golangci-lint with the shared config, go-rules, govulncheck, gitleaks
-#   test   the tests with the race detector (Testcontainers: the runner's Docker)
+#   test   the tests with the race detector (Testcontainers: the runner's Docker); with `test_parts`
+#          above 1 its packages in that many jobs at once, and `test` is then the word on all of them
 #   image  with `image_service` only: the deploy image built and run as the host runs it (non-root,
 #          health 200 on a real Postgres, info names the commit, SIGTERM exit 0); DanceClub-Platform/ci's
 #          same job (TF96), so the two stay one design
@@ -98,6 +99,14 @@ on:
         description: >-
           How many packages the `test` job tests at once, each its own `go test`. More than 1 only
           for a module whose packages' tests share no port, folder, server or other name.
+      test_parts:
+        required: false
+        type: number
+        default: 1
+        description: >-
+          Into how many jobs that run at once the packages are dealt, 1 to 4, each package to one of
+          them. 1: one job tests them all. Above 1 the check `test` waits for every part and is green
+          only when each one is. Each part pays its own setup and compile, so only for a long `test`.
       danceclub_platform:
         required: false
         type: boolean
@@ -344,7 +353,13 @@ jobs:
         run: rm -f "$CONFIG_FILE"
 
   test:
-    name: test
+    # The check `test` is what a ruleset requires: this job's name alone, or in parts the job below's.
+    name: ${{ inputs.test_parts == 1 && 'test' || format('test, part {0} of {1}', matrix.part, inputs.test_parts) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The parts by their count; a count that is not here has no jobs, which fails the run.
+        part: ${{ fromJSON('[[],[1],[1,2],[1,2,3],[1,2,3,4]]')[inputs.test_parts] }}
     runs-on: [self-hosted, "021"]
     permissions:
       contents: read
@@ -409,21 +424,19 @@ jobs:
       # left to run alone at the end. A package's output is printed whole when it ends. Every package
       # runs; the step names each one that did not pass. In a random order (-shuffle=on, its seed
       # printed for a rerun): a test that passes only after another one leans on state it should reset.
+      # In parts, every part deals the same list the same way, each package to the part with the least
+      # test code so far, and runs its own; it stops when the parts together are not the list.
       - name: Tests with the race detector, in a random order
         env:
           CGO_ENABLED: "1"
           TEST_JOBS: ${{ inputs.test_jobs }}
+          PART: ${{ matrix.part }}
+          PARTS: ${{ strategy.job-total }}
         run: |
           set -uo pipefail
           if ! [[ "$TEST_JOBS" =~ ^[1-9][0-9]*$ ]]; then
             echo "::error::test_jobs must be a whole number, 1 or more (got '$TEST_JOBS')."
             exit 1
-          fi
-          # Every test binary compiled first, all packages at once (-c: compile, never run); the runs
-          # then reuse the build cache. The binaries go nowhere: written to one folder, two packages of
-          # one name collide and nothing compiles. Not fatal: a run names a package that fails to build.
-          if ! out=$(go test -race -c -o /dev/null ./... 2>&1); then
-            printf '::warning::The parallel test compile failed; the packages compile one by one.\n%s\n' "$out"
           fi
           list=$(go list -f '{{.ImportPath}} {{.Dir}}' ./...) || exit 1
           export results="$RUNNER_TEMP/test-results"
@@ -432,7 +445,35 @@ jobs:
           : >"$results/passed"
           while read -r pkg dir; do
             echo "$(cat "$dir"/*_test.go 2>/dev/null | wc -c) $pkg"
-          done <<<"$list" | sort -k1,1nr -k2 | cut -d' ' -f2 >"$results/packages"
+          done <<<"$list" | sort -k1,1nr -k2 >"$results/sizes"
+          deal() {
+            awk -v part="$1" -v parts="$PARTS" '{
+              to = 1
+              for (i = 2; i <= parts; i++) if (size[i] + 0 < size[to] + 0) to = i
+              size[to] += $1
+              if (to == part) print $2
+            }' "$results/sizes"
+          }
+          deal "$PART" >"$results/packages"
+          compiled=(./...)
+          if [ "$PARTS" -gt 1 ]; then
+            for ((p = 1; p <= PARTS; p++)); do deal "$p"; done | sort >"$results/dealt"
+            if ! diff <(cut -d' ' -f2 "$results/sizes" | sort) "$results/dealt"; then
+              echo "::error::The $PARTS parts together are not every package once (above: < in no part, > dealt too often)."
+              exit 1
+            fi
+            if [ ! -s "$results/packages" ]; then
+              echo "::error::Part $PART of $PARTS has no package: test_parts is more than this module has."
+              exit 1
+            fi
+            mapfile -t compiled <"$results/packages"
+          fi
+          # Every test binary compiled first, all of this job's at once (-c: compile, never run); the runs
+          # then reuse the build cache. The binaries go nowhere: written to one folder, two packages of
+          # one name collide and nothing compiles. Not fatal: a run names a package that fails to build.
+          if ! out=$(go test -race -c -o /dev/null "${compiled[@]}" 2>&1); then
+            printf '::warning::The parallel test compile failed; the packages compile one by one.\n%s\n' "$out"
+          fi
           run_package() {
             local log="$results/${1//\//_}.log" start=$SECONDS
             if go test -race -shuffle=on "$1" >"$log" 2>&1; then echo "$1" >>"$results/passed"; fi
@@ -449,7 +490,7 @@ jobs:
             printf '::error::Tests failed in %s\n' $failed
             exit 1
           fi
-          echo "$(wc -l <"$results/passed") packages passed, $TEST_JOBS at a time."
+          echo "$(wc -l <"$results/passed") packages passed, $TEST_JOBS at a time (part $PART of $PARTS)."
 
       - name: The platform module's token removed
         if: always() && inputs.danceclub_platform
@@ -457,6 +498,24 @@ jobs:
         env:
           CONFIG_FILE: ${{ steps.platform-token.outputs.config-file }}
         run: rm -f "$CONFIG_FILE"
+
+  # In parts, the check `test`: green only when every part is. It runs whatever became of them, for a
+  # skipped check counts as passed. With one part the job above is `test`, and this one, skipped, must
+  # not carry that name.
+  tested:
+    name: ${{ inputs.test_parts == 1 && 'test, its parts' || 'test' }}
+    needs: test
+    if: always() && inputs.test_parts != 1
+    runs-on: [self-hosted, "021"]
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every part passed
+        env:
+          RESULT: ${{ needs.test.result }}
+        run: |
+          echo "The parts together: $RESULT"
+          [ "$RESULT" = success ]
 
   # The deploy image, built and run as the host runs it, beside `check` and `test`: the binary built as
   # ghcr-compose-deploy.yml builds it (static, -buildvcs), the module's Dockerfile around it, then the

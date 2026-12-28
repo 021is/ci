@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `.github/actions/private-module-token`: a read token for the one private repository its caller
+  names, for a Go module kept there. As `danceclub-platform-token`: in one git config file under
+  RUNNER_TEMP, removed by the calling job, the app token revoked at the job's end. It adds to the
+  git config and GOPRIVATE an earlier step left, so both fit in one job, that one first.
+
 ### Fixed
 
 - `check-go.yml`, `pr-check-gradle.yml`: the workflow-level concurrency group starts with the

@@ -107,6 +107,13 @@ on:
           Into how many jobs that run at once the packages are dealt, 1 to 4, each package to one of
           them. 1: one job tests them all. Above 1 the check `test` waits for every part and is green
           only when each one is. Each part pays its own setup and compile, so only for a long `test`.
+      test_timeout:
+        required: false
+        type: string
+        default: "10m"
+        description: >-
+          How long the tests of one package may take (go test -timeout), as go says it: 10m, 25m. The
+          race detector makes a package several times slower, so a large one can need more than 10m.
       danceclub_platform:
         required: false
         type: boolean
@@ -430,12 +437,17 @@ jobs:
         env:
           CGO_ENABLED: "1"
           TEST_JOBS: ${{ inputs.test_jobs }}
+          TEST_TIMEOUT: ${{ inputs.test_timeout }}
           PART: ${{ matrix.part }}
           PARTS: ${{ strategy.job-total }}
         run: |
           set -uo pipefail
           if ! [[ "$TEST_JOBS" =~ ^[1-9][0-9]*$ ]]; then
             echo "::error::test_jobs must be a whole number, 1 or more (got '$TEST_JOBS')."
+            exit 1
+          fi
+          if ! [[ "$TEST_TIMEOUT" =~ ^[1-9][0-9]*m$ ]]; then
+            echo "::error::test_timeout must be whole minutes, as 10m (got '$TEST_TIMEOUT')."
             exit 1
           fi
           list=$(go list -f '{{.ImportPath}} {{.Dir}}' ./...) || exit 1
@@ -476,7 +488,7 @@ jobs:
           fi
           run_package() {
             local log="$results/${1//\//_}.log" start=$SECONDS
-            if go test -race -shuffle=on "$1" >"$log" 2>&1; then echo "$1" >>"$results/passed"; fi
+            if go test -race -shuffle=on -timeout "$TEST_TIMEOUT" "$1" >"$log" 2>&1; then echo "$1" >>"$results/passed"; fi
             echo "($((SECONDS - start)) s: $1)" >>"$log"
             flock "$results/lock" cat "$log"
           }

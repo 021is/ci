@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names, for a Go module kept there. As `danceclub-platform-token`: in one git config file under
   RUNNER_TEMP, removed by the calling job, the app token revoked at the job's end. It adds to the
   git config and GOPRIVATE an earlier step left, so both fit in one job, that one first.
+- `check-go.yml`: `test_timeout`, how long the tests of one package may take (default 10m, as before).
 
 ### Fixed
 
